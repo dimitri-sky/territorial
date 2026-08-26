@@ -140,27 +140,40 @@ export class InGame {
     if (this.hintTimer) clearTimeout(this.hintTimer);
     window.removeEventListener("resize", this.onResize);
     window.removeEventListener("keydown", this.onKey);
+    this.renderer.dispose();
     this.root.querySelector("#hudRoot")?.remove();
   }
 
   bind(): void {
     const c = this.renderer.canvas;
+    c.addEventListener("contextmenu", (e) => e.preventDefault());
     c.addEventListener("pointerdown", (e) => {
+      this.renderer.lastX = e.clientX;
+      this.renderer.lastY = e.clientY;
       if (e.button === 0) {
         this.renderer.dragging = false;
-        this.renderer.lastX = e.clientX;
-        this.renderer.lastY = e.clientY;
+        this.renderer.orbiting = false;
+      } else if (e.button === 2) {
+        this.renderer.orbiting = true;
+        this.renderer.dragging = false;
+        c.classList.add("dragging");
       }
     });
     c.addEventListener("pointermove", (e) => {
-      if (e.buttons !== 1) return;
       const dx = e.clientX - this.renderer.lastX;
       const dy = e.clientY - this.renderer.lastY;
+      if (this.renderer.orbiting && (e.buttons & 2)) {
+        this.clearPending();
+        this.renderer.orbitByPixels(dx, dy);
+        this.renderer.lastX = e.clientX;
+        this.renderer.lastY = e.clientY;
+        return;
+      }
+      if (e.buttons !== 1) return;
       if (Math.hypot(dx, dy) > 3) this.renderer.dragging = true;
       if (this.renderer.dragging) {
         this.clearPending();
-        this.renderer.ox += dx;
-        this.renderer.oy += dy;
+        this.renderer.panByPixels(dx, dy);
         this.renderer.lastX = e.clientX;
         this.renderer.lastY = e.clientY;
         c.classList.add("dragging");
@@ -168,17 +181,18 @@ export class InGame {
     });
     c.addEventListener("pointerup", (e) => {
       c.classList.remove("dragging");
-      if (!this.renderer.dragging && e.button === 0) this.onClick(e.clientX, e.clientY);
+      if (!this.renderer.dragging && !this.renderer.orbiting && e.button === 0) this.onClick(e.clientX, e.clientY);
       this.renderer.dragging = false;
+      this.renderer.orbiting = false;
+    });
+    c.addEventListener("pointerleave", () => {
+      c.classList.remove("dragging");
+      this.renderer.dragging = false;
+      this.renderer.orbiting = false;
     });
     c.addEventListener("wheel", (e) => {
       e.preventDefault();
-      const { x, y } = this.renderer.screenToMap(e.clientX, e.clientY);
-      const old = this.renderer.scale;
-      const next = Math.min(12, Math.max(0.25, old * (e.deltaY < 0 ? 1.12 : 1 / 1.12)));
-      this.renderer.scale = next;
-      this.renderer.ox = e.clientX - this.renderer.canvas.getBoundingClientRect().left - x * next;
-      this.renderer.oy = e.clientY - this.renderer.canvas.getBoundingClientRect().top - y * next;
+      this.renderer.zoomAt(e.clientX, e.clientY, e.deltaY < 0 ? 1.12 : 1 / 1.12);
     }, { passive: false });
 
     rootPercent(this.root).addEventListener("input", () => {
@@ -202,6 +216,7 @@ export class InGame {
     if (this.phase === "spawn") return;
     if (e.key === "p" || e.key === "P") this.votePeace();
     if (e.key === "h" || e.key === "H") this.centerOnYou();
+    if (e.key === "t" || e.key === "T") this.renderer.snapTopDown();
   };
 
   clearPending(): void {
@@ -431,10 +446,7 @@ export class InGame {
     const cx = me && me.pixels > 0 ? me.cx : pick?.x;
     const cy = me && me.pixels > 0 ? me.cy : pick?.y;
     if (cx == null || cy == null) return;
-    const scale = 3.2;
-    this.renderer.scale = scale;
-    this.renderer.ox = this.renderer.canvas.clientWidth / 2 - cx * scale;
-    this.renderer.oy = this.renderer.canvas.clientHeight / 2 - cy * scale;
+    this.renderer.focusOn(cx, cy, 3.2);
   }
 
   setPhase(phase: "spawn" | "playing"): void {

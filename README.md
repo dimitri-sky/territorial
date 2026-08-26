@@ -41,7 +41,8 @@ Guest play works even if Supabase is unreachable. Accounts and ranks need the se
 
 Controls
 --------
-- Drag to pan, wheel to zoom, **H** to jump to your land
+- Drag to pan, right-drag to tilt, wheel to zoom, **H** to jump to your land, **T** for top-down
+- Add `?render=2d` to the URL if you need the flat map
 - First 10 seconds: click the map to place (or move) your spawn. Everyone sees everyone else's pick
 - Click empty land → **Claim**. Click a neighbor → **Attack**. Coast → **Boat**
 - Bottom slider is **Send** (share of Home troops). Default 50%
