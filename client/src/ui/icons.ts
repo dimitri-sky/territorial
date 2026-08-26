@@ -31,8 +31,8 @@ export const ACTION_ICONS = {
 } as const;
 
 export const ACTION_COLORS = {
-  attack: "#e74c3c",
-  boat: "#3b9ae1",
-  truce: "#f0c14b",
-  emote: "#f4d03f",
+  attack: "#e8747c",
+  boat: "#6aa5e8",
+  truce: "#d9bc74",
+  emote: "#9aa3b5",
 } as const;

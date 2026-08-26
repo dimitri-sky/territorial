@@ -664,7 +664,7 @@ function hudHtml(): string {
   const pct = Math.round(DEFAULT_ATTACK_PCT * 100);
   return `
     <div id="hudRoot">
-    <aside class="hud leaderboard"><div id="lb"></div></aside>
+    <aside class="hud leaderboard"><h3>Standings</h3><div id="lb"></div></aside>
     <div class="hud spawn-banner hidden" id="spawnBanner" role="status"></div>
     <div class="hud balance-wrap"><div class="balance-box">
       <div class="kicker">Population</div>
