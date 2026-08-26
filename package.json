@@ -1,0 +1,24 @@
+{
+  "name": "territorial2",
+  "private": true,
+  "version": "2.0.0",
+  "description": "Territorial2 — world-map Battle Royale",
+  "workspaces": ["shared", "client", "server"],
+  "scripts": {
+    "build:map": "tsx scripts/build-world-map.ts",
+    "dev": "concurrently -n server,client -c cyan,magenta \"npm run dev -w server\" \"npm run dev -w client\"",
+    "build": "npm run build -w shared && npm run build -w client && npm run build -w server",
+    "start": "npm run start -w server",
+    "test": "npm test -w shared && npm test -w server",
+    "typecheck": "npm run typecheck -w shared && npm run typecheck -w client && npm run typecheck -w server",
+    "postinstall": "tsx scripts/build-world-map.ts"
+  },
+  "devDependencies": {
+    "concurrently": "^9.1.2",
+    "tsx": "^4.19.3",
+    "typescript": "^5.8.2"
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}

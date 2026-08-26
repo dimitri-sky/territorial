@@ -1,0 +1,15 @@
+node_modules/
+dist/
+*.tsbuildinfo
+.DS_Store
+Thumbs.db
+*.log
+.vite/
+.env
+server/.env
+**/.env
+client/public/assets/world-land.bin
+client/public/assets/world.png
+assets/world-land.bin
+assets/world.png
+assets/ne_land.geojson
