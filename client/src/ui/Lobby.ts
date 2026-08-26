@@ -25,7 +25,7 @@ export function renderLobby(root: HTMLElement, opts: {
   document.documentElement.style.setProperty("--you", hexColor(currentColor));
   root.innerHTML = `
     <div class="lobby" id="lobby">
-      <h1>Territorial2</h1>
+      <h1>Territorial<span>2</span></h1>
       <div class="card">
         <div class="lobby-map">
           <img src="/assets/world.png" alt="" />
