@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { deflateSync } from "node:zlib";
+import { deflateSync, inflateSync } from "node:zlib";
 import { MAP_H, MAP_W } from "../shared/src/constants.ts";
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
@@ -12,6 +12,21 @@ const PUBLIC_DIR = join(ROOT, "client", "public", "assets");
 const GEO_URLS = [
   "https://raw.githubusercontent.com/nvkelso/natural-earth-vector/master/geojson/ne_110m_land.geojson",
   "https://cdn.jsdelivr.net/gh/nvkelso/natural-earth-vector@master/geojson/ne_110m_land.geojson",
+];
+
+/** Terrarium DEM tiles: z=3 is 64 tiles / 2048px, comfortably above the 1754px target. */
+const DEM_Z = 3;
+const DEM_N = 1 << DEM_Z;
+const DEM_TILE = 256;
+const DEM_GRID = DEM_N * DEM_TILE;
+const DEM_CONCURRENCY = 8;
+/** Web Mercator cannot represent the poles; rows beyond this clamp to the nearest sample. */
+const MERCATOR_MAX_LAT = 85.05112878;
+/** Quantisation ceiling in metres. 9000/255 is ~35m per step, invisible at game scale. */
+const HEIGHT_MAX_M = 9000;
+const DEM_HOSTS = [
+  "https://s3.amazonaws.com/elevation-tiles-prod/terrarium",
+  "https://elevation-tiles-prod.s3.amazonaws.com/terrarium",
 ];
 
 type Ring = Array<[number, number]>;
@@ -164,7 +179,289 @@ function encodePng(width: number, height: number, rgba: Uint8Array): Buffer {
   ]);
 }
 
-function paintBackdrop(land: Uint8Array): Uint8Array {
+function paeth(a: number, b: number, c: number): number {
+  const p = a + b - c;
+  const pa = Math.abs(p - a);
+  const pb = Math.abs(p - b);
+  const pc = Math.abs(p - c);
+  if (pa <= pb && pa <= pc) return a;
+  return pb <= pc ? b : c;
+}
+
+function unfilter(raw: Buffer, width: number, height: number, channels: number): Uint8Array {
+  const stride = width * channels;
+  const out = new Uint8Array(stride * height);
+  let pos = 0;
+  for (let y = 0; y < height; y++) {
+    const filter = raw[pos++];
+    const row = y * stride;
+    const prev = row - stride;
+    for (let i = 0; i < stride; i++) {
+      const x = raw[pos + i];
+      const a = i >= channels ? out[row + i - channels] : 0;
+      const b = y > 0 ? out[prev + i] : 0;
+      const c = i >= channels && y > 0 ? out[prev + i - channels] : 0;
+      let v: number;
+      switch (filter) {
+        case 0:
+          v = x;
+          break;
+        case 1:
+          v = x + a;
+          break;
+        case 2:
+          v = x + b;
+          break;
+        case 3:
+          v = x + ((a + b) >> 1);
+          break;
+        case 4:
+          v = x + paeth(a, b, c);
+          break;
+        default:
+          throw new Error(`png filter ${filter}`);
+      }
+      out[row + i] = v & 255;
+    }
+    pos += stride;
+  }
+  return out;
+}
+
+/** Mirror of encodePng: 8-bit non-interlaced truecolour only, which is what terrarium serves. */
+function decodePng(buf: Buffer): {
+  width: number;
+  height: number;
+  channels: number;
+  data: Uint8Array;
+} {
+  if (buf.length < 8 || buf.readUInt32BE(0) !== 0x89504e47) throw new Error("not a png");
+  let pos = 8;
+  let width = 0;
+  let height = 0;
+  let channels = 0;
+  const idat: Buffer[] = [];
+  while (pos + 8 <= buf.length) {
+    const len = buf.readUInt32BE(pos);
+    const type = buf.toString("ascii", pos + 4, pos + 8);
+    const body = buf.subarray(pos + 8, pos + 8 + len);
+    if (type === "IHDR") {
+      width = body.readUInt32BE(0);
+      height = body.readUInt32BE(4);
+      if (body[8] !== 8) throw new Error(`png bit depth ${body[8]}`);
+      if (body[12] !== 0) throw new Error("interlaced png");
+      const colorType = body[9];
+      channels = colorType === 2 ? 3 : colorType === 6 ? 4 : 0;
+      if (!channels) throw new Error(`png color type ${colorType}`);
+    } else if (type === "IDAT") {
+      idat.push(Buffer.from(body));
+    } else if (type === "IEND") {
+      break;
+    }
+    pos += 12 + len;
+  }
+  if (!width || !height || !idat.length) throw new Error("png missing data");
+  const raw = inflateSync(Buffer.concat(idat));
+  return { width, height, channels, data: unfilter(raw, width, height, channels) };
+}
+
+async function fetchTile(tx: number, ty: number): Promise<Buffer | null> {
+  for (const host of DEM_HOSTS) {
+    try {
+      const res = await fetch(`${host}/${DEM_Z}/${tx}/${ty}.png`, {
+        signal: AbortSignal.timeout(30_000),
+      });
+      if (!res.ok) continue;
+      return Buffer.from(await res.arrayBuffer());
+    } catch {
+      /* try next */
+    }
+  }
+  return null;
+}
+
+/** Downloads the z=3 terrarium pyramid into one Web Mercator grid of metres. */
+async function bakeDem(): Promise<Float32Array | null> {
+  const grid = new Float32Array(DEM_GRID * DEM_GRID);
+  const jobs: Array<[number, number]> = [];
+  for (let ty = 0; ty < DEM_N; ty++) {
+    for (let tx = 0; tx < DEM_N; tx++) jobs.push([tx, ty]);
+  }
+  let cursor = 0;
+  let failed = 0;
+  const worker = async (): Promise<void> => {
+    for (;;) {
+      const job = jobs[cursor++];
+      if (!job) return;
+      const [tx, ty] = job;
+      const buf = await fetchTile(tx, ty);
+      if (!buf) {
+        failed++;
+        continue;
+      }
+      let png: ReturnType<typeof decodePng>;
+      try {
+        png = decodePng(buf);
+      } catch {
+        failed++;
+        continue;
+      }
+      if (png.channels < 3) {
+        failed++;
+        continue;
+      }
+      for (let y = 0; y < png.height; y++) {
+        const gy = ty * DEM_TILE + y;
+        if (gy >= DEM_GRID) break;
+        for (let x = 0; x < png.width; x++) {
+          const gx = tx * DEM_TILE + x;
+          if (gx >= DEM_GRID) break;
+          const s = (y * png.width + x) * png.channels;
+          grid[gy * DEM_GRID + gx] =
+            png.data[s] * 256 + png.data[s + 1] + png.data[s + 2] / 256 - 32768;
+        }
+      }
+    }
+  };
+  await Promise.all(Array.from({ length: DEM_CONCURRENCY }, () => worker()));
+  if (failed) console.warn(`DEM: ${failed}/${jobs.length} tiles unavailable.`);
+  return failed > jobs.length / 8 ? null : grid;
+}
+
+function latToMercY(lat: number): number {
+  const clamped = Math.max(-MERCATOR_MAX_LAT, Math.min(MERCATOR_MAX_LAT, lat));
+  const rad = (clamped * Math.PI) / 180;
+  return 0.5 - Math.log(Math.tan(Math.PI / 4 + rad / 2)) / (2 * Math.PI);
+}
+
+function sampleDem(grid: Float32Array, u: number, v: number): number {
+  const fx = u * (DEM_GRID - 1);
+  const fy = v * (DEM_GRID - 1);
+  const x0 = Math.floor(fx);
+  const y0 = Math.floor(fy);
+  const x1 = Math.min(DEM_GRID - 1, x0 + 1);
+  const y1 = Math.min(DEM_GRID - 1, y0 + 1);
+  const tx = fx - x0;
+  const ty = fy - y0;
+  const a = grid[y0 * DEM_GRID + x0];
+  const b = grid[y0 * DEM_GRID + x1];
+  const c = grid[y1 * DEM_GRID + x0];
+  const d = grid[y1 * DEM_GRID + x1];
+  return (a + (b - a) * tx) * (1 - ty) + (c + (d - c) * tx) * ty;
+}
+
+/** Inverse of project(): equirectangular rows map back through the Mercator y curve. */
+function reprojectDem(grid: Float32Array): Float32Array {
+  const out = new Float32Array(MAP_W * MAP_H);
+  for (let y = 0; y < MAP_H; y++) {
+    const lat = 90 - ((y + 0.5) / MAP_H) * 180;
+    const v = latToMercY(lat);
+    const row = y * MAP_W;
+    for (let x = 0; x < MAP_W; x++) {
+      out[row + x] = sampleDem(grid, (x + 0.5) / MAP_W, v);
+    }
+  }
+  return out;
+}
+
+function chamferDistance(land: Uint8Array, fromLand: boolean): Float32Array {
+  const diag = Math.SQRT2;
+  const d = new Float32Array(land.length);
+  for (let i = 0; i < land.length; i++) d[i] = !!land[i] === fromLand ? 0 : 1e9;
+  for (let y = 0; y < MAP_H; y++) {
+    for (let x = 0; x < MAP_W; x++) {
+      const i = y * MAP_W + x;
+      let v = d[i];
+      if (x > 0) v = Math.min(v, d[i - 1] + 1);
+      if (y > 0) v = Math.min(v, d[i - MAP_W] + 1);
+      if (y > 0 && x > 0) v = Math.min(v, d[i - MAP_W - 1] + diag);
+      if (y > 0 && x < MAP_W - 1) v = Math.min(v, d[i - MAP_W + 1] + diag);
+      d[i] = v;
+    }
+  }
+  for (let y = MAP_H - 1; y >= 0; y--) {
+    for (let x = MAP_W - 1; x >= 0; x--) {
+      const i = y * MAP_W + x;
+      let v = d[i];
+      if (x < MAP_W - 1) v = Math.min(v, d[i + 1] + 1);
+      if (y < MAP_H - 1) v = Math.min(v, d[i + MAP_W] + 1);
+      if (y < MAP_H - 1 && x < MAP_W - 1) v = Math.min(v, d[i + MAP_W + 1] + diag);
+      if (y < MAP_H - 1 && x > 0) v = Math.min(v, d[i + MAP_W - 1] + diag);
+      d[i] = v;
+    }
+  }
+  return d;
+}
+
+/** Same spirit as FALLBACK_CONTINENTS: keep the build green when the network is not there. */
+function proceduralHeight(land: Uint8Array): Float32Array {
+  const dist = chamferDistance(land, false);
+  let maxD = 1;
+  for (let i = 0; i < dist.length; i++) if (land[i] && dist[i] > maxD) maxD = dist[i];
+  const out = new Float32Array(land.length);
+  for (let y = 0; y < MAP_H; y++) {
+    for (let x = 0; x < MAP_W; x++) {
+      const i = y * MAP_W + x;
+      if (!land[i]) continue;
+      const n = ((x * 73 + y * 149) & 255) / 255;
+      const ridge = Math.sin(x * 0.031) * Math.cos(y * 0.027) * 0.5 + 0.5;
+      const t = Math.pow(Math.min(1, dist[i] / maxD), 1.15);
+      out[i] = t * 2800 + ridge * 1400 + n * 400;
+    }
+  }
+  return out;
+}
+
+/**
+ * Terrain vertices sit every 2 tiles, so anything sharper than a ~4-tile feature
+ * aliases into needles once the relief is exaggerated. Four separable 1-2-1 passes
+ * put the height field comfortably under that limit. Water reads as zero rather than
+ * being skipped, which also gives coasts a few tiles of natural run-out into the sea.
+ */
+const HEIGHT_BLUR_PASSES = 4;
+
+/** Water to zero, negatives clamped, then blurred below the terrain grid's Nyquist. */
+function maskAndSmooth(metres: Float32Array, land: Uint8Array): Float32Array {
+  let src = new Float32Array(metres.length);
+  for (let i = 0; i < metres.length; i++) src[i] = land[i] ? Math.max(0, metres[i]) : 0;
+  let tmp = new Float32Array(src.length);
+  let out = new Float32Array(src.length);
+  for (let pass = 0; pass < HEIGHT_BLUR_PASSES; pass++) {
+    for (let y = 0; y < MAP_H; y++) {
+      const row = y * MAP_W;
+      for (let x = 0; x < MAP_W; x++) {
+        const i = row + x;
+        const l = x > 0 ? src[i - 1] : src[i];
+        const r = x < MAP_W - 1 ? src[i + 1] : src[i];
+        tmp[i] = (l + src[i] * 2 + r) * 0.25;
+      }
+    }
+    for (let y = 0; y < MAP_H; y++) {
+      const row = y * MAP_W;
+      for (let x = 0; x < MAP_W; x++) {
+        const i = row + x;
+        const u = y > 0 ? tmp[i - MAP_W] : tmp[i];
+        const d = y < MAP_H - 1 ? tmp[i + MAP_W] : tmp[i];
+        out[i] = (u + tmp[i] * 2 + d) * 0.25;
+      }
+    }
+    const spent = src;
+    src = out;
+    out = spent;
+  }
+  for (let i = 0; i < src.length; i++) if (!land[i]) src[i] = 0;
+  return src;
+}
+
+function quantizeHeight(metres: Float32Array): Uint8Array {
+  const out = new Uint8Array(metres.length);
+  for (let i = 0; i < metres.length; i++) {
+    out[i] = Math.max(0, Math.min(255, Math.round((metres[i] / HEIGHT_MAX_M) * 255)));
+  }
+  return out;
+}
+
+function paintBackdrop(land: Uint8Array, height: Uint8Array): Uint8Array {
   const rgba = new Uint8Array(MAP_W * MAP_H * 4);
   const hash = createHash("sha1").update(land).digest();
   for (let y = 0; y < MAP_H; y++) {
@@ -189,14 +486,29 @@ function paintBackdrop(land: Uint8Array): Uint8Array {
         !land[y * MAP_W + x1] ||
         !land[y0 * MAP_W + x] ||
         !land[y1 * MAP_W + x];
+      const h = height[i] / 255;
+      const absLat = Math.abs(90 - ((y + 0.5) / MAP_H) * 180);
       if (coast) {
         rgba[o] = 148;
         rgba[o + 1] = 128;
         rgba[o + 2] = 92;
-      } else {
+      } else if (h > 0.7 || (absLat > 66 && h > 0.2)) {
+        rgba[o] = 226 + (n % 8);
+        rgba[o + 1] = 230 + (n % 6);
+        rgba[o + 2] = 234;
+      } else if (h > 0.4) {
+        rgba[o] = 146 + (n % 10);
+        rgba[o + 1] = 140 + (n % 8);
+        rgba[o + 2] = 126;
+      } else if (absLat < 24 && h < 0.16) {
         rgba[o] = 198 + (n % 8);
-        rgba[o + 1] = 178 + (n % 6);
-        rgba[o + 2] = 136;
+        rgba[o + 1] = 176 + (n % 6);
+        rgba[o + 2] = 114;
+      } else {
+        const verdant = Math.max(0, 1 - absLat / 70) * (1 - h);
+        rgba[o] = Math.round(198 + (n % 8) - verdant * 42);
+        rgba[o + 1] = Math.round(178 + (n % 6) + verdant * 20);
+        rgba[o + 2] = Math.round(136 - verdant * 20);
       }
       rgba[o + 3] = 255;
     }
@@ -270,17 +582,33 @@ async function main(): Promise<void> {
   let landCount = 0;
   for (let i = 0; i < land.length; i++) if (land[i]) landCount++;
 
-  const png = encodePng(MAP_W, MAP_H, paintBackdrop(land));
-  const binPath = join(OUT_DIR, "world-land.bin");
-  const pngPath = join(OUT_DIR, "world.png");
-  writeFileSync(binPath, land);
-  writeFileSync(pngPath, png);
-  writeFileSync(join(PUBLIC_DIR, "world-land.bin"), land);
-  writeFileSync(join(PUBLIC_DIR, "world.png"), png);
+  console.log(`Baking elevation from ${DEM_N * DEM_N} terrarium tiles at z=${DEM_Z}…`);
+  const dem = await bakeDem();
+  let metres: Float32Array;
+  if (dem) {
+    metres = reprojectDem(dem);
+  } else {
+    console.warn("DEM download failed; synthesizing height from distance-to-coast.");
+    metres = proceduralHeight(land);
+  }
+  const height = quantizeHeight(maskAndSmooth(metres, land));
+
+  let peak = 0;
+  for (let i = 0; i < height.length; i++) if (height[i] > peak) peak = height[i];
+
+  const png = encodePng(MAP_W, MAP_H, paintBackdrop(land, height));
+  const writeBoth = (name: string, data: Buffer | Uint8Array): void => {
+    writeFileSync(join(OUT_DIR, name), data);
+    writeFileSync(join(PUBLIC_DIR, name), data);
+  };
+  writeBoth("world-land.bin", land);
+  writeBoth("world.png", png);
+  writeBoth("world-height.bin", height);
 
   console.log(`World map ${MAP_W}x${MAP_H}, land pixels: ${landCount.toLocaleString()}`);
-  console.log(`Wrote ${binPath}`);
-  if (!existsSync(pngPath)) throw new Error("png missing");
+  console.log(`Peak elevation: ${Math.round((peak / 255) * HEIGHT_MAX_M)} m`);
+  console.log(`Wrote ${join(OUT_DIR, "world-land.bin")}`);
+  if (!existsSync(join(OUT_DIR, "world.png"))) throw new Error("png missing");
 }
 
 main().catch((err) => {
