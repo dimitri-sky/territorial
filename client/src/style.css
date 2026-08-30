@@ -43,16 +43,6 @@ canvas.map {
 
 canvas.map.dragging { cursor: grabbing; }
 
-/* Labels, boats and spawn markers, drawn in 2D above the WebGL world. */
-canvas.map-overlay {
-  position: absolute;
-  inset: 0;
-  width: 100%;
-  height: 100%;
-  display: block;
-  pointer-events: none;
-}
-
 .hud, .lobby, .overlay {
   position: absolute;
   pointer-events: none;
