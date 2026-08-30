@@ -66,6 +66,7 @@ export class InGame {
   hintTimer: ReturnType<typeof setTimeout> | null = null;
   boatTracks = new Map<number, BoatTrack>();
   lastTickAt = 0;
+  private readonly inputAbort = new AbortController();
 
   constructor(root: HTMLElement, net: Net, canvas: HTMLCanvasElement, onLeave: () => void, onPlayAgain: () => void) {
     this.root = root;
@@ -140,46 +141,48 @@ export class InGame {
     if (this.hintTimer) clearTimeout(this.hintTimer);
     window.removeEventListener("resize", this.onResize);
     window.removeEventListener("keydown", this.onKey);
+    this.inputAbort.abort();
+    this.renderer.dispose();
     this.root.querySelector("#hudRoot")?.remove();
   }
 
   bind(): void {
     const c = this.renderer.canvas;
     c.addEventListener("pointerdown", (e) => {
-      if (e.button === 0) {
+      if (e.button === 0 || e.button === 2) {
         this.renderer.dragging = false;
         this.renderer.lastX = e.clientX;
         this.renderer.lastY = e.clientY;
+        c.setPointerCapture(e.pointerId);
       }
-    });
+    }, { signal: this.inputAbort.signal });
     c.addEventListener("pointermove", (e) => {
-      if (e.buttons !== 1) return;
+      const left = (e.buttons & 1) !== 0;
+      const right = (e.buttons & 2) !== 0;
+      if (!left && !right) return;
       const dx = e.clientX - this.renderer.lastX;
       const dy = e.clientY - this.renderer.lastY;
       if (Math.hypot(dx, dy) > 3) this.renderer.dragging = true;
       if (this.renderer.dragging) {
         this.clearPending();
-        this.renderer.ox += dx;
-        this.renderer.oy += dy;
+        if (right) this.renderer.orbitByPixels(dx, dy);
+        else this.renderer.panByPixels(dx, dy);
         this.renderer.lastX = e.clientX;
         this.renderer.lastY = e.clientY;
         c.classList.add("dragging");
       }
-    });
+    }, { signal: this.inputAbort.signal });
     c.addEventListener("pointerup", (e) => {
       c.classList.remove("dragging");
       if (!this.renderer.dragging && e.button === 0) this.onClick(e.clientX, e.clientY);
       this.renderer.dragging = false;
-    });
+      if (c.hasPointerCapture(e.pointerId)) c.releasePointerCapture(e.pointerId);
+    }, { signal: this.inputAbort.signal });
     c.addEventListener("wheel", (e) => {
       e.preventDefault();
-      const { x, y } = this.renderer.screenToMap(e.clientX, e.clientY);
-      const old = this.renderer.scale;
-      const next = Math.min(12, Math.max(0.25, old * (e.deltaY < 0 ? 1.12 : 1 / 1.12)));
-      this.renderer.scale = next;
-      this.renderer.ox = e.clientX - this.renderer.canvas.getBoundingClientRect().left - x * next;
-      this.renderer.oy = e.clientY - this.renderer.canvas.getBoundingClientRect().top - y * next;
-    }, { passive: false });
+      this.renderer.zoomAt(e.clientX, e.clientY, e.deltaY < 0 ? 1.12 : 1 / 1.12);
+    }, { passive: false, signal: this.inputAbort.signal });
+    c.addEventListener("contextmenu", (e) => e.preventDefault(), { signal: this.inputAbort.signal });
 
     rootPercent(this.root).addEventListener("input", () => {
       const el = rootPercent(this.root);
@@ -193,15 +196,30 @@ export class InGame {
     });
     this.root.querySelector("#peaceBtn")!.addEventListener("click", () => this.votePeace());
     this.root.querySelector("#leaveBtn")!.addEventListener("click", () => this.onLeave());
-    this.root.querySelector("#again")!.addEventListener("click", () => this.onPlayAgain());
+    this.root.querySelector("#resetBtn")!.addEventListener("click", () => this.resetGame());
+    const lighting = this.root.querySelector<HTMLButtonElement>("#lightingBtn")!;
+    lighting.textContent = this.renderer.lightingLabel();
+    lighting.addEventListener("click", () => {
+      lighting.textContent = this.renderer.cycleLightingMode();
+    });
+    this.root.querySelector("#again")!.addEventListener("click", () => this.resetGame());
     this.root.querySelector("#winMenu")!.addEventListener("click", () => this.onLeave());
     window.addEventListener("keydown", this.onKey);
   }
 
   onKey = (e: KeyboardEvent): void => {
+    if (e.key === "r" || e.key === "R") {
+      this.resetGame();
+      return;
+    }
     if (this.phase === "spawn") return;
     if (e.key === "p" || e.key === "P") this.votePeace();
     if (e.key === "h" || e.key === "H") this.centerOnYou();
+    if (e.key === "t" || e.key === "T") this.renderer.toggleTopDown();
+    if (e.key === "n" || e.key === "N") {
+      const lighting = this.root.querySelector<HTMLButtonElement>("#lightingBtn");
+      if (lighting) lighting.textContent = this.renderer.cycleLightingMode();
+    }
   };
 
   clearPending(): void {
@@ -238,6 +256,11 @@ export class InGame {
 
   isIncoming(owner: number): boolean {
     return this.attacks.some((a) => a.attackerId === owner && a.targetId === this.you);
+  }
+
+  resetGame(): void {
+    this.net.send({ type: "reset" });
+    this.showHint("Resetting match…");
   }
 
   votePeace(): void {
@@ -431,10 +454,7 @@ export class InGame {
     const cx = me && me.pixels > 0 ? me.cx : pick?.x;
     const cy = me && me.pixels > 0 ? me.cy : pick?.y;
     if (cx == null || cy == null) return;
-    const scale = 3.2;
-    this.renderer.scale = scale;
-    this.renderer.ox = this.renderer.canvas.clientWidth / 2 - cx * scale;
-    this.renderer.oy = this.renderer.canvas.clientHeight / 2 - cy * scale;
+    this.renderer.focusOn(cx, cy, 3.2);
   }
 
   setPhase(phase: "spawn" | "playing"): void {
@@ -446,8 +466,15 @@ export class InGame {
     this.you = you;
     this.players = players;
     this.picks = picks;
+    this.attacks = [];
+    this.boats = [];
+    this.truces = [];
+    this.stats = null;
+    this.boatTracks.clear();
     this.spawnEndsAt = endsAt;
     this.spectating = !you;
+    this.renderer.owners.fill(0);
+    this.renderer.rebuildOverlay(players);
     this.setPhase("spawn");
     this.syncHud(true);
     this.centerOnYou();
@@ -694,7 +721,9 @@ function hudHtml(): string {
       <div class="hud-hint hidden" id="hudHint"></div>
       <div class="dock-row">
         <button id="leaveBtn" title="Leave to the main menu">Leave</button>
+        <button id="resetBtn" title="Start a new match (R)">Reset</button>
         <button id="peaceBtn" title="Vote for peace (P)">Peace</button>
+        <button id="lightingBtn" title="Cycle automatic, day, and night lighting (N)">Light: Auto</button>
       </div>
     </div>
     <div class="popup hidden" id="popup"></div>

@@ -138,6 +138,10 @@ export class GameRoom {
           this.beginSpawn(typeof msg.nations === "number" ? msg.nations : DEFAULT_NATIONS);
         }
         break;
+      case "reset":
+        client.ready = true;
+        this.beginSpawn(DEFAULT_NATIONS);
+        break;
       case "setPercent":
         if (client.playerId && this.phase === "running") {
           this.world.setPercent(client.playerId, clampNum(msg.value, 0, MAX_ATTACK_PCT) ?? 0);

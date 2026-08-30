@@ -5,7 +5,7 @@ import { InGame } from "./ui/InGame.ts";
 import { renderLobby, type LobbyCtl } from "./ui/Lobby.ts";
 
 const app = document.querySelector<HTMLDivElement>("#app")!;
-const canvas = document.createElement("canvas");
+let canvas = document.createElement("canvas");
 canvas.className = "map";
 app.append(canvas);
 
@@ -79,6 +79,7 @@ function playAgainFromWin(): void {
 async function ensureGame(): Promise<InGame> {
   if (game) return game;
   game = new InGame(app, net, canvas, leaveToMenu, playAgainFromWin);
+  canvas = game.renderer.canvas;
   await game.init();
   return game;
 }

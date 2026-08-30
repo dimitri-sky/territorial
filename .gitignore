@@ -10,6 +10,8 @@ server/.env
 **/.env
 client/public/assets/world-land.bin
 client/public/assets/world.png
+client/public/assets/world-height.bin
 assets/world-land.bin
 assets/world.png
+assets/world-height.bin
 assets/ne_land.geojson

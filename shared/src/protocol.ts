@@ -86,6 +86,7 @@ export interface AuthPublic {
 export type ClientMessage =
   | { type: "join"; name: string; color: number; sessionKey?: string; token?: string }
   | { type: "start"; nations: number }
+  | { type: "reset" }
   | { type: "setPercent"; value: number }
   | { type: "attack"; targetId: number; x: number; y: number }
   | { type: "boat"; x: number; y: number }

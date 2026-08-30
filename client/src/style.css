@@ -37,11 +37,16 @@ canvas.map {
   inset: 0;
   width: 100%;
   height: 100%;
-  cursor: grab;
+  cursor: move;
   display: block;
 }
 
-canvas.map.dragging { cursor: grabbing; }
+canvas.map-overlay {
+  z-index: 1;
+  pointer-events: none;
+}
+
+canvas.map.dragging { cursor: move; }
 
 .hud, .lobby, .overlay {
   position: absolute;

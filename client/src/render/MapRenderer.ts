@@ -1,7 +1,8 @@
 import { MAP_H, MAP_W, TICK_MS, UNOWNED_ID, WATER_ID, decodeOwnedRuns, hexColor, rgb } from "@worldclaim/shared";
 import type { BoatPublic, PlayerPublic, SpawnPick } from "@worldclaim/shared";
+import { MapRenderer3D, supportsWebGL2 } from "./MapRenderer3D.ts";
 
-export class MapRenderer {
+export class MapRenderer2D {
   canvas: HTMLCanvasElement;
   ctx: CanvasRenderingContext2D;
   overlay = new ImageData(MAP_W, MAP_H);
@@ -295,6 +296,46 @@ export class MapRenderer {
     }
     return best;
   }
+
+  panByPixels(dx: number, dy: number): void {
+    this.ox += dx;
+    this.oy += dy;
+  }
+
+  zoomAt(sx: number, sy: number, factor: number): void {
+    const { x, y } = this.screenToMap(sx, sy);
+    const next = Math.min(12, Math.max(0.25, this.scale * factor));
+    const rect = this.canvas.getBoundingClientRect();
+    this.scale = next;
+    this.ox = sx - rect.left - x * next;
+    this.oy = sy - rect.top - y * next;
+  }
+
+  orbitByPixels(_dx: number, _dy: number): void {
+    // The classic renderer is always top-down.
+  }
+
+  toggleTopDown(): void {
+    // The classic renderer is already top-down.
+  }
+
+  focusOn(x: number, y: number, zoom = 3.2): void {
+    this.scale = zoom;
+    this.ox = this.canvas.clientWidth / 2 - x * zoom;
+    this.oy = this.canvas.clientHeight / 2 - y * zoom;
+  }
+
+  lightingLabel(): string {
+    return "Light: Classic";
+  }
+
+  cycleLightingMode(): string {
+    return this.lightingLabel();
+  }
+
+  dispose(): void {
+    // Canvas 2D resources are owned by the browser.
+  }
 }
 
 function formatShort(n: number): string {
@@ -302,6 +343,134 @@ function formatShort(n: number): string {
   if (v >= 1_000_000) return `${(v / 1_000_000).toFixed(2)}M`;
   if (v >= 10_000) return `${(v / 1000).toFixed(1)}k`;
   return String(v);
+}
+
+type RendererBackend = MapRenderer2D | MapRenderer3D;
+
+export class MapRenderer {
+  private readonly backend: RendererBackend;
+
+  constructor(canvas: HTMLCanvasElement) {
+    const force2D = new URLSearchParams(location.search).get("render") === "2d";
+    if (!force2D && supportsWebGL2()) {
+      try {
+        this.backend = new MapRenderer3D(canvas);
+        return;
+      } catch (error) {
+        console.warn("3D renderer initialization failed; using the classic renderer.", error);
+        const replacement = canvas.cloneNode(false) as HTMLCanvasElement;
+        replacement.className = canvas.className;
+        canvas.replaceWith(replacement);
+        this.backend = new MapRenderer2D(replacement);
+        return;
+      }
+    }
+    this.backend = new MapRenderer2D(canvas);
+  }
+
+  get canvas(): HTMLCanvasElement {
+    return this.backend.canvas;
+  }
+
+  get owners(): Uint16Array {
+    return this.backend.owners;
+  }
+
+  get dragging(): boolean {
+    return this.backend.dragging;
+  }
+
+  set dragging(value: boolean) {
+    this.backend.dragging = value;
+  }
+
+  get lastX(): number {
+    return this.backend.lastX;
+  }
+
+  set lastX(value: number) {
+    this.backend.lastX = value;
+  }
+
+  get lastY(): number {
+    return this.backend.lastY;
+  }
+
+  set lastY(value: number) {
+    this.backend.lastY = value;
+  }
+
+  load(): Promise<void> {
+    return this.backend.load();
+  }
+
+  fit(): void {
+    this.backend.fit();
+  }
+
+  resize(): void {
+    this.backend.resize();
+  }
+
+  applyOwned(owned: number[], players: PlayerPublic[]): void {
+    this.backend.applyOwned(owned, players);
+  }
+
+  applyDeltas(deltas: number[], players: PlayerPublic[]): void {
+    this.backend.applyDeltas(deltas, players);
+  }
+
+  rebuildOverlay(players: PlayerPublic[]): void {
+    this.backend.rebuildOverlay(players);
+  }
+
+  screenToMap(sx: number, sy: number): { x: number; y: number } {
+    return this.backend.screenToMap(sx, sy);
+  }
+
+  mapToScreen(x: number, y: number): { x: number; y: number } {
+    return this.backend.mapToScreen(x, y);
+  }
+
+  draw(players: PlayerPublic[], boats: BoatPublic[], you: number, picks: SpawnPick[] = []): void {
+    this.backend.draw(players, boats, you, picks);
+  }
+
+  hitBoat(mx: number, my: number, boats: BoatPublic[]): BoatPublic | null {
+    return this.backend.hitBoat(mx, my, boats);
+  }
+
+  panByPixels(dx: number, dy: number): void {
+    this.backend.panByPixels(dx, dy);
+  }
+
+  zoomAt(sx: number, sy: number, factor: number): void {
+    this.backend.zoomAt(sx, sy, factor);
+  }
+
+  orbitByPixels(dx: number, dy: number): void {
+    this.backend.orbitByPixels(dx, dy);
+  }
+
+  toggleTopDown(): void {
+    this.backend.toggleTopDown();
+  }
+
+  focusOn(x: number, y: number, zoom = 3.2): void {
+    this.backend.focusOn(x, y, zoom);
+  }
+
+  lightingLabel(): string {
+    return this.backend.lightingLabel();
+  }
+
+  cycleLightingMode(): string {
+    return this.backend.cycleLightingMode();
+  }
+
+  dispose(): void {
+    this.backend.dispose();
+  }
 }
 
 export { TICK_MS };

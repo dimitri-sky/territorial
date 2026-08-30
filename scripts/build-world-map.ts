@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { deflateSync } from "node:zlib";
+import { deflateSync, inflateSync } from "node:zlib";
 import { MAP_H, MAP_W } from "../shared/src/constants.ts";
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
@@ -14,7 +14,20 @@ const GEO_URLS = [
   "https://cdn.jsdelivr.net/gh/nvkelso/natural-earth-vector@master/geojson/ne_110m_land.geojson",
 ];
 
+const DEM_ZOOM = 3;
+const DEM_SIDE = 1 << DEM_ZOOM;
+const DEM_TILE_SIZE = 256;
+const DEM_URL = "https://s3.amazonaws.com/elevation-tiles-prod/terrarium";
+const MAX_HEIGHT_METERS = 9000;
+
 type Ring = Array<[number, number]>;
+
+type DecodedPng = {
+  width: number;
+  height: number;
+  channels: 3 | 4;
+  pixels: Uint8Array;
+};
 
 interface GeoJSON {
   type: string;
@@ -164,7 +177,192 @@ function encodePng(width: number, height: number, rgba: Uint8Array): Buffer {
   ]);
 }
 
-function paintBackdrop(land: Uint8Array): Uint8Array {
+function paethPredictor(a: number, b: number, c: number): number {
+  const p = a + b - c;
+  const pa = Math.abs(p - a);
+  const pb = Math.abs(p - b);
+  const pc = Math.abs(p - c);
+  if (pa <= pb && pa <= pc) return a;
+  return pb <= pc ? b : c;
+}
+
+function decodePng(data: Buffer): DecodedPng {
+  const signature = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
+  if (!data.subarray(0, 8).equals(signature)) throw new Error("DEM tile is not a PNG");
+
+  let width = 0;
+  let height = 0;
+  let channels: 3 | 4 = 4;
+  const idat: Buffer[] = [];
+  for (let offset = 8; offset + 12 <= data.length;) {
+    const length = data.readUInt32BE(offset);
+    const type = data.toString("ascii", offset + 4, offset + 8);
+    const body = data.subarray(offset + 8, offset + 8 + length);
+    if (type === "IHDR") {
+      width = body.readUInt32BE(0);
+      height = body.readUInt32BE(4);
+      const bitDepth = body[8];
+      const colorType = body[9];
+      if (bitDepth !== 8 || (colorType !== 2 && colorType !== 6) || body[12] !== 0) {
+        throw new Error(`Unsupported DEM PNG format: depth=${bitDepth}, color=${colorType}, interlace=${body[12]}`);
+      }
+      channels = colorType === 2 ? 3 : 4;
+    } else if (type === "IDAT") {
+      idat.push(body);
+    } else if (type === "IEND") {
+      break;
+    }
+    offset += length + 12;
+  }
+  if (!width || !height || !idat.length) throw new Error("Incomplete DEM PNG");
+
+  const packed = inflateSync(Buffer.concat(idat));
+  const stride = width * channels;
+  if (packed.length !== height * (stride + 1)) throw new Error("Unexpected DEM PNG payload size");
+  const pixels = new Uint8Array(width * height * channels);
+  for (let y = 0; y < height; y++) {
+    const filter = packed[y * (stride + 1)];
+    const src = y * (stride + 1) + 1;
+    const dst = y * stride;
+    for (let x = 0; x < stride; x++) {
+      const raw = packed[src + x];
+      const left = x >= channels ? pixels[dst + x - channels] : 0;
+      const up = y > 0 ? pixels[dst + x - stride] : 0;
+      const upLeft = y > 0 && x >= channels ? pixels[dst + x - stride - channels] : 0;
+      let value = raw;
+      if (filter === 1) value += left;
+      else if (filter === 2) value += up;
+      else if (filter === 3) value += Math.floor((left + up) / 2);
+      else if (filter === 4) value += paethPredictor(left, up, upLeft);
+      else if (filter !== 0) throw new Error(`Unsupported DEM PNG filter ${filter}`);
+      pixels[dst + x] = value & 0xff;
+    }
+  }
+  return { width, height, channels, pixels };
+}
+
+async function fetchDemTiles(): Promise<DecodedPng[] | null> {
+  try {
+    const jobs: Array<Promise<DecodedPng>> = [];
+    for (let ty = 0; ty < DEM_SIDE; ty++) {
+      for (let tx = 0; tx < DEM_SIDE; tx++) {
+        jobs.push((async () => {
+          const url = `${DEM_URL}/${DEM_ZOOM}/${tx}/${ty}.png`;
+          const res = await fetch(url, { signal: AbortSignal.timeout(30_000) });
+          if (!res.ok) throw new Error(`${res.status} ${url}`);
+          return decodePng(Buffer.from(await res.arrayBuffer()));
+        })());
+      }
+    }
+    const tiles = await Promise.all(jobs);
+    if (tiles.some((tile) => tile.width !== DEM_TILE_SIZE || tile.height !== DEM_TILE_SIZE)) {
+      throw new Error("Unexpected DEM tile dimensions");
+    }
+    return tiles;
+  } catch (err) {
+    console.warn(`DEM download failed; using procedural relief. ${String(err)}`);
+    return null;
+  }
+}
+
+function sampleTerrarium(tiles: DecodedPng[], worldX: number, worldY: number): number {
+  const lat = 90 - ((worldY + 0.5) / MAP_H) * 180;
+  const clampedLat = Math.max(-85.05112878, Math.min(85.05112878, lat));
+  const latRad = clampedLat * Math.PI / 180;
+  const mercatorY = 0.5 - Math.log(Math.tan(Math.PI / 4 + latRad / 2)) / (2 * Math.PI);
+  const globalX = Math.min(DEM_SIDE * DEM_TILE_SIZE - 1, ((worldX + 0.5) / MAP_W) * DEM_SIDE * DEM_TILE_SIZE);
+  const globalY = Math.min(DEM_SIDE * DEM_TILE_SIZE - 1, Math.max(0, mercatorY * DEM_SIDE * DEM_TILE_SIZE));
+  const tileX = Math.min(DEM_SIDE - 1, Math.floor(globalX / DEM_TILE_SIZE));
+  const tileY = Math.min(DEM_SIDE - 1, Math.floor(globalY / DEM_TILE_SIZE));
+  const pixelX = Math.min(DEM_TILE_SIZE - 1, Math.floor(globalX - tileX * DEM_TILE_SIZE));
+  const pixelY = Math.min(DEM_TILE_SIZE - 1, Math.floor(globalY - tileY * DEM_TILE_SIZE));
+  const tile = tiles[tileY * DEM_SIDE + tileX];
+  const offset = (pixelY * tile.width + pixelX) * tile.channels;
+  return tile.pixels[offset] * 256 + tile.pixels[offset + 1] + tile.pixels[offset + 2] / 256 - 32768;
+}
+
+function distanceInsideLand(land: Uint8Array): Uint16Array {
+  const far = 0xffff;
+  const distance = new Uint16Array(land.length);
+  distance.fill(far);
+  for (let y = 0; y < MAP_H; y++) {
+    for (let x = 0; x < MAP_W; x++) {
+      const i = y * MAP_W + x;
+      if (!land[i]) {
+        distance[i] = 0;
+        continue;
+      }
+      if (x > 0) distance[i] = Math.min(distance[i], distance[i - 1] + 1);
+      if (y > 0) distance[i] = Math.min(distance[i], distance[i - MAP_W] + 1);
+    }
+  }
+  for (let y = MAP_H - 1; y >= 0; y--) {
+    for (let x = MAP_W - 1; x >= 0; x--) {
+      const i = y * MAP_W + x;
+      if (x + 1 < MAP_W) distance[i] = Math.min(distance[i], distance[i + 1] + 1);
+      if (y + 1 < MAP_H) distance[i] = Math.min(distance[i], distance[i + MAP_W] + 1);
+    }
+  }
+  return distance;
+}
+
+function proceduralHeight(land: Uint8Array): Float32Array {
+  const distance = distanceInsideLand(land);
+  const height = new Float32Array(land.length);
+  for (let y = 0; y < MAP_H; y++) {
+    for (let x = 0; x < MAP_W; x++) {
+      const i = y * MAP_W + x;
+      if (!land[i]) continue;
+      const continental = Math.min(1, distance[i] / 80);
+      const ridges =
+        Math.abs(Math.sin(x * 0.021 + Math.sin(y * 0.014) * 2.1)) * 0.55 +
+        Math.abs(Math.sin(y * 0.033 - x * 0.009)) * 0.3 +
+        Math.abs(Math.sin((x + y) * 0.071)) * 0.15;
+      const latitude = Math.abs(1 - (y / MAP_H) * 2);
+      height[i] = 80 + continental * continental * (900 + ridges * 2600) + Math.max(0, latitude - 0.72) * 2200;
+    }
+  }
+  return height;
+}
+
+function bakeHeight(land: Uint8Array, tiles: DecodedPng[] | null): Uint8Array {
+  const meters = tiles ? new Float32Array(land.length) : proceduralHeight(land);
+  if (tiles) {
+    for (let y = 0; y < MAP_H; y++) {
+      for (let x = 0; x < MAP_W; x++) {
+        const i = y * MAP_W + x;
+        if (land[i]) meters[i] = Math.max(0, sampleTerrarium(tiles, x, y));
+      }
+    }
+  }
+
+  let current = meters;
+  for (let pass = 0; pass < 3; pass++) {
+    const smoothed = new Float32Array(meters.length);
+    for (let y = 0; y < MAP_H; y++) {
+      for (let x = 0; x < MAP_W; x++) {
+        const i = y * MAP_W + x;
+        if (!land[i]) continue;
+        let total = current[i] * 4;
+        let weight = 4;
+        if (x > 0 && land[i - 1]) { total += current[i - 1]; weight++; }
+        if (x + 1 < MAP_W && land[i + 1]) { total += current[i + 1]; weight++; }
+        if (y > 0 && land[i - MAP_W]) { total += current[i - MAP_W]; weight++; }
+        if (y + 1 < MAP_H && land[i + MAP_W]) { total += current[i + MAP_W]; weight++; }
+        smoothed[i] = total / weight;
+      }
+    }
+    current = smoothed;
+  }
+
+  const height = new Uint8Array(land.length);
+  for (let i = 0; i < height.length; i++) {
+    height[i] = land[i] ? Math.round(Math.min(MAX_HEIGHT_METERS, current[i]) / MAX_HEIGHT_METERS * 255) : 0;
+  }
+  return height;
+}
+
+function paintBackdrop(land: Uint8Array, height: Uint8Array): Uint8Array {
   const rgba = new Uint8Array(MAP_W * MAP_H * 4);
   const hash = createHash("sha1").update(land).digest();
   for (let y = 0; y < MAP_H; y++) {
@@ -194,9 +392,20 @@ function paintBackdrop(land: Uint8Array): Uint8Array {
         rgba[o + 1] = 128;
         rgba[o + 2] = 92;
       } else {
-        rgba[o] = 198 + (n % 8);
-        rgba[o + 1] = 178 + (n % 6);
-        rgba[o + 2] = 136;
+        const altitude = height[i] / 255;
+        const polar = Math.max(0, Math.abs(1 - (y / MAP_H) * 2) - 0.72) / 0.28;
+        const snow = Math.min(1, Math.max(altitude * 1.9 - 0.48, polar * 0.62));
+        rgba[o] = 198 + (n % 8) + Math.round(snow * 33);
+        rgba[o + 1] = 178 + (n % 6) + Math.round(snow * 48);
+        rgba[o + 2] = 136 + Math.round(snow * 79);
+        const hL = height[y * MAP_W + x0];
+        const hR = height[y * MAP_W + x1];
+        const hN = height[y0 * MAP_W + x];
+        const hS = height[y1 * MAP_W + x];
+        const hillshade = Math.max(0.7, Math.min(1.24, 0.96 + (hL - hR) * 0.028 + (hN - hS) * 0.034));
+        rgba[o] = Math.min(255, Math.round(rgba[o] * hillshade));
+        rgba[o + 1] = Math.min(255, Math.round(rgba[o + 1] * hillshade));
+        rgba[o + 2] = Math.min(255, Math.round(rgba[o + 2] * hillshade));
       }
       rgba[o + 3] = 255;
     }
@@ -267,18 +476,25 @@ async function main(): Promise<void> {
   fillEvenOdd(land, rings);
   dropSpecks(land, 12);
 
+  const demTiles = await fetchDemTiles();
+  const height = bakeHeight(land, demTiles);
+
   let landCount = 0;
   for (let i = 0; i < land.length; i++) if (land[i]) landCount++;
 
-  const png = encodePng(MAP_W, MAP_H, paintBackdrop(land));
+  const png = encodePng(MAP_W, MAP_H, paintBackdrop(land, height));
   const binPath = join(OUT_DIR, "world-land.bin");
+  const heightPath = join(OUT_DIR, "world-height.bin");
   const pngPath = join(OUT_DIR, "world.png");
   writeFileSync(binPath, land);
+  writeFileSync(heightPath, height);
   writeFileSync(pngPath, png);
   writeFileSync(join(PUBLIC_DIR, "world-land.bin"), land);
+  writeFileSync(join(PUBLIC_DIR, "world-height.bin"), height);
   writeFileSync(join(PUBLIC_DIR, "world.png"), png);
 
   console.log(`World map ${MAP_W}x${MAP_H}, land pixels: ${landCount.toLocaleString()}`);
+  console.log(`Elevation: ${demTiles ? "Terrarium z3" : "procedural fallback"}; wrote ${heightPath}`);
   console.log(`Wrote ${binPath}`);
   if (!existsSync(pngPath)) throw new Error("png missing");
 }
